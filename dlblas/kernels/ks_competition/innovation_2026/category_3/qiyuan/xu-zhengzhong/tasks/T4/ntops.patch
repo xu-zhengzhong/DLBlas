@@ -1,0 +1,776 @@
+diff --git a/benchmarks/bench_fused_mla_rope_cache_write.py b/benchmarks/bench_fused_mla_rope_cache_write.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..71da82180837780eff81d84c31c9d58a35dab335
+--- /dev/null
++++ b/benchmarks/bench_fused_mla_rope_cache_write.py
+@@ -0,0 +1,151 @@
++"""Benchmark MLA RoPE + compressed KV-cache write fusion."""
++
++import torch
++from _benchmark import benchmark_mean, selected_config
++
++import ntops
++from ntops.torch.utils import _cached_make
++
++DEVICE = "cuda"
++DTYPE = torch.bfloat16
++NUM_HEADS = 128  # documented MLA geometry; cache writer itself is head-shared
++KV_LORA_RANK = 512
++ROPE_DIM = 64
++CACHE_BLOCK_SIZE = 16
++TILE_SIZE = 128
++AUTOTUNE_WARPS = (1, 2, 4, 8)
++AUTOTUNE_STAGES = (1, 2)
++MAX_NUM_CONFIGS = 8
++
++
++def _make_inputs(tokens):
++    kv_c = torch.randn(tokens, KV_LORA_RANK, device=DEVICE, dtype=DTYPE)
++    k_pe = torch.randn(tokens, ROPE_DIM, device=DEVICE, dtype=DTYPE)
++    num_blocks = (tokens + CACHE_BLOCK_SIZE - 1) // CACHE_BLOCK_SIZE + 4
++    kv_cache = torch.empty(
++        num_blocks,
++        CACHE_BLOCK_SIZE,
++        KV_LORA_RANK + ROPE_DIM,
++        device=DEVICE,
++        dtype=DTYPE,
++    )
++    slot_mapping = torch.arange(tokens, device=DEVICE, dtype=torch.int64)
++    positions = torch.arange(tokens, device=DEVICE, dtype=torch.int64)
++    half = ROPE_DIM // 2
++    theta = 10000 ** (-2 * torch.arange(half, device=DEVICE) / ROPE_DIM)
++    phase = positions.to(torch.float32)[:, None] * theta[None, :]
++    cos_sin_cache = torch.cat((phase.cos(), phase.sin()), dim=-1)
++    return kv_c, k_pe, kv_cache, slot_mapping, positions, cos_sin_cache
++
++
++def _torch_rope(k_pe, positions, cos_sin_cache):
++    half = ROPE_DIM // 2
++    table = cos_sin_cache.index_select(0, positions)
++    cos = table[:, :half].to(torch.float32)
++    sin = table[:, half:].to(torch.float32)
++    x0 = k_pe[:, 0::2].to(torch.float32)
++    x1 = k_pe[:, 1::2].to(torch.float32)
++    output = torch.empty_like(k_pe, dtype=torch.float32)
++    output[:, 0::2] = x0 * cos - x1 * sin
++    output[:, 1::2] = x0 * sin + x1 * cos
++    return output.to(k_pe.dtype)
++
++
++def _torch_unfused(inputs):
++    kv_c, k_pe, cache, slots, positions, table = inputs
++    k_rot = _torch_rope(k_pe, positions, table)
++    block = slots // CACHE_BLOCK_SIZE
++    offset = slots % CACHE_BLOCK_SIZE
++    cache[block, offset, :KV_LORA_RANK] = kv_c
++    cache[block, offset, KV_LORA_RANK:] = k_rot
++
++
++def _torch_rope_only(inputs):
++    _, k_pe, _, slots, positions, table = inputs
++    del slots
++    return _torch_rope(k_pe, positions, table)
++
++
++def _torch_cache_only(inputs, k_rot):
++    kv_c, _, cache, slots, _, _ = inputs
++    block = slots // CACHE_BLOCK_SIZE
++    offset = slots % CACHE_BLOCK_SIZE
++    cache[block, offset, :KV_LORA_RANK] = kv_c
++    cache[block, offset, KV_LORA_RANK:] = k_rot
++
++
++def _kernel_handle(inputs):
++    entry_dim = KV_LORA_RANK + ROPE_DIM
++    tile_size = max(
++        1 << (TILE_SIZE - 1).bit_length(),
++        1 << (entry_dim - 1).bit_length(),
++    )
++    return _cached_make(
++        ntops.kernels.fused_mla_rope_cache_write.premake,
++        KV_LORA_RANK,
++        ROPE_DIM,
++        dtype=DTYPE,
++        block_size=tile_size,
++        cache_block_size=CACHE_BLOCK_SIZE,
++        cos_dtype=inputs[-1].dtype,
++        num_warps=AUTOTUNE_WARPS,
++        num_stages=AUTOTUNE_STAGES,
++        max_num_configs=MAX_NUM_CONFIGS,
++    )
++
++
++def main():
++    if not torch.cuda.is_available():
++        raise RuntimeError("CUDA is required for this benchmark")
++    print(f"torch={torch.__version__}")
++    print(f"device={torch.cuda.get_device_name()}")
++    print(
++        "scenario,tokens,heads,latent,rope,torch_rope_mean_us,"
++        "torch_cache_mean_us,torch_unfused_mean_us,best_num_warps,"
++        "best_num_stages,autotuned_mean_us,"
++        "speedup_vs_pytorch"
++    )
++
++    for scenario, tokens in (
++        ("decode", 1),
++        ("concurrent_decode", 10),
++        ("long_context", 2048),
++    ):
++        inputs = _make_inputs(tokens)
++
++        def rope_only():
++            return _torch_rope_only(inputs)
++
++        rotated = _torch_rope_only(inputs)
++
++        def cache_only():
++            return _torch_cache_only(inputs, rotated)
++
++        def unfused():
++            return _torch_unfused(inputs)
++
++        def autotuned():
++            return ntops.torch.fused_mla_rope_cache_write(
++                *inputs,
++                block_size=TILE_SIZE,
++                num_warps=AUTOTUNE_WARPS,
++                num_stages=AUTOTUNE_STAGES,
++                max_num_configs=MAX_NUM_CONFIGS,
++            )
++
++        autotuned()
++        torch.cuda.synchronize()
++        warps, stages = selected_config(_kernel_handle(inputs))
++        rope_us = benchmark_mean(rope_only)
++        cache_us = benchmark_mean(cache_only)
++        unfused_us = benchmark_mean(unfused)
++        auto_us = benchmark_mean(autotuned)
++        print(
++            f"{scenario},{tokens},{NUM_HEADS},{KV_LORA_RANK},{ROPE_DIM},"
++            f"{rope_us:.3f},{cache_us:.3f},{unfused_us:.3f},{warps},{stages},"
++            f"{auto_us:.3f},{unfused_us / auto_us:.3f}"
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/ntops/kernels/__init__.py b/src/ntops/kernels/__init__.py
+index 3167b4dc723de9142cbac26b07a77e152d720946..0fc1b530db0aca69e51ad417e13336afc9e13ec3 100644
+--- a/src/ntops/kernels/__init__.py
++++ b/src/ntops/kernels/__init__.py
+@@ -27,6 +27,7 @@ from ntops.kernels import (
+     eq,
+     exp,
+     fmax,
++    fused_mla_rope_cache_write,
+     ge,
+     gelu,
+     gt,
+@@ -152,4 +153,5 @@ __all__ = [
+     "lp_pool2d",
+     "lp_pool3d",
+     "max",
++    "fused_mla_rope_cache_write",
+ ]
+diff --git a/src/ntops/kernels/fused_mla_rope_cache_write.py b/src/ntops/kernels/fused_mla_rope_cache_write.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c6f0536c52dec1991ba0490194e325d7130bb88
+--- /dev/null
++++ b/src/ntops/kernels/fused_mla_rope_cache_write.py
+@@ -0,0 +1,159 @@
++"""NineToothed fused MLA RoPE + compressed KV-cache write kernel.
++
++The cache entry follows vLLM's MLA layout:
++
++    [compressed kv_c | RoPE(k_pe)]
++
++``kv_c`` is the shared low-rank K/V latent.  It is not expanded into
++per-head K/V in this kernel.  ``k_pe`` is the shared rotary key component and
++is rotated in-place in the write path.
++"""
++
++import ninetoothed
++import ninetoothed.language as ntl
++from ninetoothed import Tensor
++
++
++def _source_view(tensor):
++    return tensor.tile((1,) * tensor.ndim)
++
++
++def arrangement(
++    output_anchor,
++    kv_c,
++    k_pe,
++    kv_cache,
++    slot_mapping,
++    positions,
++    cos_sin_cache,
++    entry_dim,
++    tile_size,
++    kv_lora_rank,
++    rope_dim,
++    cache_block_size,
++):
++    # A real output anchor keeps the side-effecting cache store in the SSA graph
++    # on backends that cannot lower a cache-only launch. The wrapper discards
++    # this duplicate compressed entry after the kernel completes.
++    output_anchor = output_anchor.tile((1, tile_size.value))
++    output_anchor.dtype = output_anchor.dtype.squeeze(0)
++    kv_c, k_pe, kv_cache, slot_mapping, positions, cos_sin_cache = (
++        _source_view(tensor)
++        for tensor in (
++            kv_c,
++            k_pe,
++            kv_cache,
++            slot_mapping,
++            positions,
++            cos_sin_cache,
++        )
++    )
++    return (
++        output_anchor,
++        kv_c,
++        k_pe,
++        kv_cache,
++        slot_mapping,
++        positions,
++        cos_sin_cache,
++        entry_dim,
++        tile_size,
++        kv_lora_rank,
++        rope_dim,
++        cache_block_size,
++    )
++
++
++def application(
++    output_anchor,
++    kv_c,
++    k_pe,
++    kv_cache,
++    slot_mapping,
++    positions,
++    cos_sin_cache,
++    entry_dim,
++    tile_size,
++    kv_lora_rank,
++    rope_dim,
++    cache_block_size,
++):
++    token_idx = output_anchor.offsets(0)
++    feature = output_anchor.offsets(1)
++    feature_valid = feature < entry_dim
++    nope_mask = feature_valid & (feature < kv_lora_rank)
++    rope_mask = feature_valid & (feature >= kv_lora_rank)
++    nope_feature = ntl.where(nope_mask, feature, 0)
++    rope_feature = ntl.where(rope_mask, feature - kv_lora_rank, 0)
++    pair = rope_feature // 2
++    even = (rope_feature & 1) == 0
++
++    latent_value = kv_c.source[token_idx, nope_feature]
++    kpe0 = k_pe.source[token_idx, pair * 2]
++    kpe1 = k_pe.source[token_idx, pair * 2 + 1]
++    position = positions.source[token_idx].to(ntl.int64)
++    cos = cos_sin_cache.source[position, pair]
++    sin = cos_sin_cache.source[position, rope_dim // 2 + pair]
++    rotated = ntl.where(
++        even,
++        kpe0 * cos - kpe1 * sin,
++        kpe0 * sin + kpe1 * cos,
++    )
++    cache_value = ntl.where(nope_mask, latent_value, rotated).to(kv_c.dtype)
++
++    output_anchor = cache_value  # noqa: F841
++
++    # Negative slots are padding. Indexed stores include source-shape bounds
++    # masks, so mapping padding to a negative block suppresses the write.
++    slot = slot_mapping.source[token_idx].to(ntl.int64)
++    write_slot = ntl.where(slot >= 0, slot, -1)
++    block_idx = write_slot // cache_block_size
++    block_offset = write_slot % cache_block_size
++    kv_cache.source[block_idx, block_offset, feature] = cache_value
++
++
++def premake(
++    kv_lora_rank,
++    rope_dim,
++    dtype=None,
++    block_size=128,
++    cache_block_size=16,
++    cos_dtype=None,
++):
++    entry_dim = kv_lora_rank + rope_dim
++    dynamic = {"constexpr": True, "upper_bound": 2**20}
++    tensors = (
++        Tensor(
++            shape=(None, entry_dim),
++            dtype=dtype,
++            shape_options=(dynamic, {"constexpr": True}),
++        ),
++        Tensor(
++            shape=(None, kv_lora_rank),
++            dtype=dtype,
++            shape_options=(dynamic, {"constexpr": True}),
++        ),
++        Tensor(
++            shape=(None, rope_dim),
++            dtype=dtype,
++            shape_options=(dynamic, {"constexpr": True}),
++        ),
++        Tensor(
++            shape=(None, None, entry_dim),
++            dtype=dtype,
++            shape_options=(dynamic, dynamic, {"constexpr": True}),
++        ),
++        Tensor(shape=(None,), dtype="int64", shape_options=(dynamic,)),
++        Tensor(shape=(None,), dtype="int64", shape_options=(dynamic,)),
++        Tensor(
++            shape=(None, rope_dim),
++            dtype=cos_dtype or ninetoothed.float32,
++            shape_options=(dynamic, {"constexpr": True}),
++        ),
++        Tensor(0, constexpr=True, value=entry_dim),
++        Tensor(0, constexpr=True, value=block_size),
++        Tensor(0, constexpr=True, value=kv_lora_rank),
++        Tensor(0, constexpr=True, value=rope_dim),
++        Tensor(0, constexpr=True, value=cache_block_size),
++    )
++    return arrangement, application, tensors
+diff --git a/src/ntops/torch/__init__.py b/src/ntops/torch/__init__.py
+index 090397138b027cc9b2fdeb44e315c7faa32fe38f..be611088edcd5ac83bba65899147ccfaa89ad6d2 100644
+--- a/src/ntops/torch/__init__.py
++++ b/src/ntops/torch/__init__.py
+@@ -26,6 +26,10 @@ from ntops.torch.dropout import dropout
+ from ntops.torch.eq import eq
+ from ntops.torch.exp import exp
+ from ntops.torch.fmax import fmax
++from ntops.torch.fused_mla_rope_cache_write import (
++    fused_mla_rope_cache_write,
++    fused_mla_rope_cache_write_reference,
++)
+ from ntops.torch.ge import ge
+ from ntops.torch.gelu import gelu
+ from ntops.torch.gt import gt
+@@ -153,4 +157,6 @@ __all__ = [
+     "lp_pool2d",
+     "lp_pool3d",
+     "max",
++    "fused_mla_rope_cache_write",
++    "fused_mla_rope_cache_write_reference",
+ ]
+diff --git a/src/ntops/torch/fused_mla_rope_cache_write.py b/src/ntops/torch/fused_mla_rope_cache_write.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f071d62950c4a0b02aedaf00e9b7cb693ed3b89f
+--- /dev/null
++++ b/src/ntops/torch/fused_mla_rope_cache_write.py
+@@ -0,0 +1,204 @@
++"""PyTorch interface for fused MLA RoPE + compressed cache writes."""
++
++import torch
++
++import ntops
++from ntops.torch.utils import _cached_make
++
++
++def _validate_inputs(
++    kv_c,
++    k_pe,
++    kv_cache,
++    slot_mapping,
++    positions,
++    cos_sin_cache,
++):
++    if kv_c.ndim != 2:
++        raise ValueError("kv_c must have shape [num_tokens, kv_lora_rank]")
++    if k_pe.ndim not in (2, 3):
++        raise ValueError(
++            "k_pe must have shape [num_tokens, rope_dim] or [num_tokens, 1, rope_dim]"
++        )
++    if kv_cache.ndim != 3:
++        raise ValueError("kv_cache must have shape [num_blocks, block_size, entry_dim]")
++    if slot_mapping.ndim != 1 or positions.ndim != 1:
++        raise ValueError("slot_mapping and positions must be one-dimensional")
++    if cos_sin_cache.ndim != 2:
++        raise ValueError("cos_sin_cache must have shape [max_position, rope_dim]")
++
++    rope_dim = k_pe.shape[-1]
++    num_tokens = slot_mapping.shape[0]
++    if rope_dim <= 0 or rope_dim % 2:
++        raise ValueError("rope_dim must be a positive even number")
++    if kv_c.shape[1] <= 0:
++        raise ValueError("kv_c must have a positive latent width")
++    if kv_c.shape[0] < num_tokens or k_pe.shape[0] < num_tokens:
++        raise ValueError(
++            "source tensors must contain at least slot_mapping.size(0) tokens"
++        )
++    if positions.shape[0] != num_tokens:
++        raise ValueError("positions must have one value per slot_mapping entry")
++    if k_pe.ndim == 3 and k_pe.shape[1] != 1:
++        raise ValueError("rank-3 k_pe must have shape [num_tokens, 1, rope_dim]")
++    if k_pe.numel() < num_tokens * rope_dim:
++        raise ValueError("k_pe does not contain enough token values")
++    if cos_sin_cache.shape[1] != rope_dim:
++        raise ValueError(
++            "cos_sin_cache width must equal packed rope_dim (cos[0:R/2] | sin[0:R/2])"
++        )
++    if kv_cache.shape[2] != kv_c.shape[1] + rope_dim:
++        raise ValueError(
++            "kv_cache entry dimension must equal latent width + rope width"
++        )
++    if kv_cache.shape[0] <= 0 or kv_cache.shape[1] <= 0:
++        raise ValueError("kv_cache must have positive block and block-size dimensions")
++    if kv_c.dtype not in (torch.float16, torch.bfloat16, torch.float32):
++        raise TypeError("MLA inputs and cache must use float16, bfloat16, or float32")
++    if slot_mapping.dtype != torch.int64:
++        raise TypeError("slot_mapping must be torch.int64")
++    if positions.dtype not in (torch.int32, torch.int64):
++        raise TypeError("positions must be torch.int32 or torch.int64")
++    tensors = (kv_c, k_pe, kv_cache, slot_mapping, positions, cos_sin_cache)
++    if any(t.device != kv_c.device for t in tensors):
++        raise ValueError("all tensors must be on the same device")
++    if any(t.dtype != kv_c.dtype for t in (k_pe, kv_cache)):
++        raise TypeError("kv_c, k_pe, and kv_cache must share dtype")
++    if cos_sin_cache.dtype not in (kv_c.dtype, torch.float32):
++        raise TypeError("cos_sin_cache must use the input dtype or torch.float32")
++
++
++def fused_mla_rope_cache_write(
++    kv_c,
++    k_pe,
++    kv_cache,
++    slot_mapping,
++    positions,
++    cos_sin_cache,
++    *,
++    block_size=128,
++    num_warps=(1, 2, 4, 8),
++    num_stages=(1, 2),
++    max_num_configs=8,
++):
++    """Fuse RoPE(k_pe) with an in-place compressed MLA KV-cache write.
++
++    The cache entry written for each non-padding slot is
++    ``[kv_c[token] | RoPE(k_pe[token])]``.  ``kv_c`` remains the shared
++    low-rank K/V latent; it is never expanded to per-head K/V.  This operation
++    returns ``None`` like vLLM's ``concat_and_cache_mla``.  By default Triton
++    autotunes the launch configuration and caches the winner by input key.
++    """
++    _validate_inputs(kv_c, k_pe, kv_cache, slot_mapping, positions, cos_sin_cache)
++    if not kv_c.is_cuda:
++        raise RuntimeError("fused_mla_rope_cache_write requires a CUDA device")
++    if (
++        not isinstance(block_size, int)
++        or isinstance(block_size, bool)
++        or block_size <= 0
++    ):
++        raise ValueError("block_size must be a positive integer")
++
++    if k_pe.ndim == 3:
++        k_pe = k_pe.reshape(k_pe.shape[0], k_pe.shape[-1])
++    if positions.dtype == torch.int32:
++        positions = positions.to(torch.int64)
++
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return None
++    # Keep indirect source accesses on one contiguous specialization. Some
++    # Triton backends cannot compile the non-unit-stride indexed-store variant.
++    cache_output = kv_cache
++    kv_c, k_pe, slot_mapping, positions, cos_sin_cache = (
++        tensor if tensor.is_contiguous() else tensor.contiguous()
++        for tensor in (kv_c, k_pe, slot_mapping, positions, cos_sin_cache)
++    )
++    if not kv_cache.is_contiguous():
++        kv_cache = kv_cache.contiguous()
++
++    latent = kv_c.shape[1]
++    rope_dim = k_pe.shape[-1]
++    entry_dim = latent + rope_dim
++    tile_size = max(
++        1 << (block_size - 1).bit_length(),
++        1 << (entry_dim - 1).bit_length(),
++    )
++    # A real output root is required by the NineToothed SSA path on DCU. It is
++    # one compressed entry per token, not a per-head query tensor, and is
++    # discarded after anchoring the cache side effect.
++    output_anchor = torch.empty(
++        (num_tokens, entry_dim), dtype=kv_c.dtype, device=kv_c.device
++    )
++    kernel = _cached_make(
++        ntops.kernels.fused_mla_rope_cache_write.premake,
++        latent,
++        rope_dim,
++        dtype=kv_c.dtype,
++        block_size=tile_size,
++        cache_block_size=kv_cache.shape[1],
++        cos_dtype=cos_sin_cache.dtype,
++        num_warps=num_warps,
++        num_stages=num_stages,
++        max_num_configs=max_num_configs,
++    )
++    kernel(
++        output_anchor,
++        kv_c,
++        k_pe,
++        kv_cache,
++        slot_mapping,
++        positions,
++        cos_sin_cache,
++        entry_dim,
++        tile_size,
++        latent,
++        rope_dim,
++        kv_cache.shape[1],
++    )
++    if kv_cache is not cache_output:
++        cache_output.copy_(kv_cache)
++    return None
++
++
++def fused_mla_rope_cache_write_reference(
++    kv_c,
++    k_pe,
++    kv_cache,
++    slot_mapping,
++    positions,
++    cos_sin_cache,
++):
++    """PyTorch reference for the fused cache-only operation."""
++    _validate_inputs(kv_c, k_pe, kv_cache, slot_mapping, positions, cos_sin_cache)
++    if k_pe.ndim == 3:
++        k_pe = k_pe.reshape(k_pe.shape[0], k_pe.shape[-1])
++    num_tokens = slot_mapping.shape[0]
++    if num_tokens == 0:
++        return None
++    rope_dim = k_pe.shape[-1]
++    half = rope_dim // 2
++    table = cos_sin_cache.index_select(0, positions.to(torch.long))
++    cos = table[:, :half].to(torch.float32)
++    sin = table[:, half:].to(torch.float32)
++    x0 = k_pe[:num_tokens, 0::2].to(torch.float32)
++    x1 = k_pe[:num_tokens, 1::2].to(torch.float32)
++    rotated = torch.empty_like(k_pe[:num_tokens], dtype=torch.float32)
++    rotated[:, 0::2] = x0 * cos - x1 * sin
++    rotated[:, 1::2] = x0 * sin + x1 * cos
++    rotated = rotated.to(kv_c.dtype)
++
++    for token_idx, slot in enumerate(slot_mapping.tolist()):
++        if slot < 0:
++            continue
++        block_idx, block_offset = divmod(slot, kv_cache.shape[1])
++        cache_base = kv_cache[block_idx, block_offset]
++        cache_base[: kv_c.shape[1]] = kv_c[token_idx]
++        cache_base[kv_c.shape[1] :] = rotated[token_idx]
++    return None
++
++
++__all__ = [
++    "fused_mla_rope_cache_write",
++    "fused_mla_rope_cache_write_reference",
++]
+diff --git a/tests/test_fused_mla_rope_cache_write.py b/tests/test_fused_mla_rope_cache_write.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..471187ab0b1c354091ae8af8cf8eae9e5b121f4e
+--- /dev/null
++++ b/tests/test_fused_mla_rope_cache_write.py
+@@ -0,0 +1,198 @@
++import pytest
++import torch
++
++import ntops
++from tests.skippers import skip_if_cuda_not_available
++
++
++def _tables(max_position, rope_dim, dtype, device):
++    return torch.randn(max_position, rope_dim, dtype=dtype, device=device)
++
++
++def test_fused_mla_rope_cache_write_validates_contract():
++    kv_c = torch.randn(2, 8)
++    k_pe = torch.randn(2, 8)
++    cache = torch.randn(2, 4, 16)
++    slots = torch.tensor((0, 1), dtype=torch.int64)
++    positions = torch.tensor((0, 1), dtype=torch.int64)
++    table = _tables(4, 8, torch.float32, "cpu")
++
++    with pytest.raises(TypeError, match="float16, bfloat16, or float32"):
++        ntops.torch.fused_mla_rope_cache_write(
++            kv_c.double(),
++            k_pe.double(),
++            cache.double(),
++            slots,
++            positions,
++            table,
++        )
++
++    with pytest.raises(ValueError, match="positive even"):
++        ntops.torch.fused_mla_rope_cache_write(
++            kv_c,
++            torch.randn(2, 7),
++            torch.randn(2, 4, 15),
++            slots,
++            positions,
++            torch.randn(4, 7),
++        )
++
++    with pytest.raises(TypeError, match="slot_mapping"):
++        ntops.torch.fused_mla_rope_cache_write(
++            kv_c,
++            k_pe,
++            cache,
++            slots.to(torch.int32),
++            positions,
++            table,
++        )
++
++
++@skip_if_cuda_not_available
++@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16, torch.float32))
++@pytest.mark.parametrize("kpe_rank3", (False, True))
++def test_fused_mla_rope_cache_write(dtype, kpe_rank3):
++    device = "cuda"
++    tokens, latent, rope = 3, 8, 8
++    kv_c = torch.randn(tokens, latent, device=device, dtype=dtype)
++    k_pe = torch.randn(tokens, rope, device=device, dtype=dtype)
++    if kpe_rank3:
++        k_pe = k_pe.unsqueeze(1)
++    kv_cache = torch.randn(6, 4, latent + rope, device=device, dtype=dtype)
++    reference_cache = kv_cache.clone()
++    slot_mapping = torch.tensor((0, -1, 7), device=device, dtype=torch.int64)
++    positions = torch.tensor((0, 2, 5), device=device, dtype=torch.int64)
++    cos_sin_cache = _tables(16, rope, torch.float32, device)
++
++    result = ntops.torch.fused_mla_rope_cache_write(
++        kv_c,
++        k_pe,
++        kv_cache,
++        slot_mapping,
++        positions,
++        cos_sin_cache,
++        block_size=8,
++        num_warps=1,
++        num_stages=1,
++    )
++    reference = ntops.torch.fused_mla_rope_cache_write_reference(
++        kv_c,
++        k_pe,
++        reference_cache,
++        slot_mapping,
++        positions,
++        cos_sin_cache,
++    )
++
++    assert result is None
++    assert reference is None
++    atol = 2e-3 if dtype != torch.bfloat16 else 2e-2
++    assert torch.allclose(kv_cache, reference_cache, rtol=atol, atol=atol)
++
++
++@skip_if_cuda_not_available
++def test_fused_mla_rope_cache_write_supports_padding_source_rows():
++    device = "cuda"
++    source_tokens, latent, rope = 4, 8, 8
++    kv_c = torch.randn(source_tokens, latent, device=device, dtype=torch.float16)
++    k_pe = torch.randn(source_tokens, 1, rope, device=device, dtype=torch.float16)
++    cache = torch.zeros(4, 4, latent + rope, device=device, dtype=torch.float16)
++    reference_cache = cache.clone()
++    slots = torch.tensor((0, 5), device=device, dtype=torch.int64)
++    positions = torch.tensor((1, 3), device=device, dtype=torch.int64)
++    table = _tables(8, rope, torch.float32, device)
++
++    ntops.torch.fused_mla_rope_cache_write(
++        kv_c,
++        k_pe,
++        cache,
++        slots,
++        positions,
++        table,
++        block_size=8,
++        num_warps=1,
++        num_stages=1,
++    )
++    ntops.torch.fused_mla_rope_cache_write_reference(
++        kv_c,
++        k_pe,
++        reference_cache,
++        slots,
++        positions,
++        table,
++    )
++    assert torch.allclose(cache, reference_cache, rtol=2e-3, atol=2e-3)
++
++
++@skip_if_cuda_not_available
++def test_fused_mla_rope_cache_write_strided_inputs():
++    device = "cuda"
++    tokens, latent, rope = 2, 8, 8
++    kv_c = torch.randn(tokens, latent * 2, device=device, dtype=torch.float16)[:, ::2]
++    k_pe = torch.randn(tokens, rope * 2, device=device, dtype=torch.float16)[:, ::2]
++    cache = torch.randn(4, 4, (latent + rope) * 2, device=device, dtype=torch.float16)[
++        ..., ::2
++    ]
++    reference_cache = cache.clone()
++    slots = torch.tensor((0, 5), device=device, dtype=torch.int64)
++    positions = torch.tensor((0, 1), device=device, dtype=torch.int64)
++    table = _tables(16, rope, torch.float32, device)
++
++    result = ntops.torch.fused_mla_rope_cache_write(
++        kv_c,
++        k_pe,
++        cache,
++        slots,
++        positions,
++        table,
++        block_size=128,
++        num_warps=(1, 2, 4, 8),
++        num_stages=(1, 2),
++        max_num_configs=8,
++    )
++    reference = ntops.torch.fused_mla_rope_cache_write_reference(
++        kv_c,
++        k_pe,
++        reference_cache,
++        slots,
++        positions,
++        table,
++    )
++    assert result is None
++    assert reference is None
++    assert torch.allclose(cache, reference_cache, rtol=2e-3, atol=2e-3)
++
++
++@skip_if_cuda_not_available
++def test_fused_mla_rope_cache_write_output_anchor():
++    source_tokens, latent, rope = 4, 8, 8
++    kv_c = torch.randn(source_tokens, latent, device="cuda", dtype=torch.float16)
++    k_pe = torch.randn(source_tokens, rope, device="cuda", dtype=torch.float16)
++    cache = torch.randn(4, 4, latent + rope, device="cuda", dtype=torch.float16)
++    reference_cache = cache.clone()
++    slots = torch.tensor((0, -1, 5), device="cuda", dtype=torch.int64)
++    positions = torch.tensor((0, 1, 2), device="cuda", dtype=torch.int64)
++    table = _tables(8, rope, torch.float32, "cuda")
++
++    result = ntops.torch.fused_mla_rope_cache_write(
++        kv_c,
++        k_pe,
++        cache,
++        slots,
++        positions,
++        table,
++        block_size=8,
++        num_warps=1,
++        num_stages=1,
++    )
++    ntops.torch.fused_mla_rope_cache_write_reference(
++        kv_c,
++        k_pe,
++        reference_cache,
++        slots,
++        positions,
++        table,
++    )
++
++    assert result is None
++    assert torch.allclose(cache, reference_cache, rtol=2e-3, atol=2e-3)

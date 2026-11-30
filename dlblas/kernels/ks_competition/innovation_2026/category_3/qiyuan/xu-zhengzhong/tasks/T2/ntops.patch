@@ -1,0 +1,1013 @@
+diff --git a/benchmarks/bench_block_scaled_fp8_mm.py b/benchmarks/bench_block_scaled_fp8_mm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e857e5a8d845bd7391820cbe1ab629ad92eafa0f
+--- /dev/null
++++ b/benchmarks/bench_block_scaled_fp8_mm.py
+@@ -0,0 +1,139 @@
++"""Benchmark BlockWise1x128 x BlockWise128x128 FP8 projection shapes."""
++
++import importlib
++
++import torch
++import torch.nn.functional as F
++from _benchmark import benchmark_mean, selected_config
++
++import ntops
++
++_block_scaled_fp8_mm_module = importlib.import_module("ntops.torch.block_scaled_fp8_mm")
++
++
++def _column_major(value):
++    return value.t().contiguous().t()
++
++
++def _make_inputs(m, n, k):
++    mat_a = torch.randn((m, k), device="cuda").clamp(-3, 3).to(torch.float8_e4m3fn)
++    weight = torch.randn((n, k), device="cuda").clamp(-3, 3).to(torch.float8_e4m3fn)
++    k_blocks = k // 128
++    padded_k_blocks = ((k_blocks + 3) // 4) * 4
++    scale_a = _column_major(
++        torch.ones((m, k_blocks), device="cuda", dtype=torch.float32)
++    )
++    scale_b = _column_major(
++        torch.ones(
++            (padded_k_blocks, n // 128),
++            device="cuda",
++            dtype=torch.float32,
++        )
++    )
++    return mat_a, weight.t(), scale_a, scale_b
++
++
++def _torch_dtype_reference(mat_a, mat_b, scale_a, scale_b):
++    """Dequantize through PyTorch's FP8 dtype conversion, then run FP32 MM."""
++    m, k = mat_a.shape
++    n = mat_b.shape[1]
++    k_blocks = k // 128
++
++    dequant_a = (
++        mat_a.float().reshape(m, k_blocks, 128) * scale_a.float().unsqueeze(-1)
++    ).reshape(m, k)
++    expanded_scale_b = scale_b[:k_blocks].float().repeat_interleave(128, dim=1)
++    dequant_b = (
++        mat_b.float().reshape(k_blocks, 128, n) * expanded_scale_b.unsqueeze(1)
++    ).reshape(k, n)
++    return (dequant_a @ dequant_b).to(torch.bfloat16)
++
++
++def _select_reference(mat_a, mat_b, scale_a, scale_b):
++    native = getattr(F, "scaled_mm", None)
++    if callable(native):
++
++        def run_native():
++            return native(
++                mat_a,
++                mat_b,
++                scale_a,
++                ntops.torch.ScalingType.BlockWise1x128,
++                scale_b,
++                ntops.torch.ScalingType.BlockWise128x128,
++            )
++
++        try:
++            return "torch.nn.functional.scaled_mm", run_native, run_native()
++        except (NotImplementedError, RuntimeError, TypeError, ValueError):
++            pass
++
++    def run_dtype_reference():
++        return _torch_dtype_reference(mat_a, mat_b, scale_a, scale_b)
++
++    return "torch_dtype_dequant_mm", run_dtype_reference, run_dtype_reference()
++
++
++def main():
++    if not torch.cuda.is_available():
++        raise RuntimeError("a CUDA-compatible accelerator is required")
++
++    print(f"torch={torch.__version__}")
++    print(f"hip={torch.version.hip}")
++    print(f"device={torch.cuda.get_device_name()}")
++    print(
++        "scenario,M,N,K,reference_provider,reference_mean_us,ntops_mean_us,"
++        "best_num_warps,best_num_stages,speedup_vs_reference,tflops,"
++        "max_abs_error"
++    )
++    scenarios = (
++        ("attention_decode", 1, 4096, 4096),
++        ("moe_expert", 32, 14336, 4096),
++        ("linear_prefill", 128, 4096, 4096),
++    )
++    for name, m, n, k in scenarios:
++        mat_a, mat_b, scale_a, scale_b = _make_inputs(m, n, k)
++
++        def run_ntops():
++            return ntops.torch.block_scaled_fp8_mm(
++                mat_a,
++                mat_b,
++                scale_a,
++                ntops.torch.ScalingType.BlockWise1x128,
++                scale_b,
++                ntops.torch.ScalingType.BlockWise128x128,
++            )
++
++        with torch.inference_mode():
++            output = run_ntops()
++            reference_provider, run_reference, reference = _select_reference(
++                mat_a, mat_b, scale_a, scale_b
++            )
++            torch.testing.assert_close(output, reference, rtol=0.03, atol=0.03)
++            max_abs_error = (output.float() - reference.float()).abs().max().item()
++            torch.cuda.synchronize()
++
++        kernel = _block_scaled_fp8_mm_module._make_kernel(
++            mat_a.dtype,
++            torch.bfloat16,
++            None,
++            mat_a.device,
++        )
++        _, fixed_warps, fixed_stages, _ = (
++            _block_scaled_fp8_mm_module._kernel_tuning_config(mat_a.device)
++        )
++        fallback_warps = fixed_warps if isinstance(fixed_warps, int) else fixed_warps[0]
++        warps, stages = selected_config(kernel, fallback=(fallback_warps, fixed_stages))
++
++        reference_us = benchmark_mean(run_reference)
++        ntops_us = benchmark_mean(run_ntops)
++        tflops = 2.0 * m * n * k / (ntops_us * 1.0e6)
++        print(
++            f"{name},{m},{n},{k},{reference_provider},{reference_us:.3f},"
++            f"{ntops_us:.3f},{warps},{stages},{reference_us / ntops_us:.3f},"
++            f"{tflops:.3f},{max_abs_error:.6f}"
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/ntops/kernels/__init__.py b/src/ntops/kernels/__init__.py
+index 9b8befe7a78c5109f6e4d16c5e030dbb3e717458..e42866b0264b4d7a98c17f91a849386a9909632d 100644
+--- a/src/ntops/kernels/__init__.py
++++ b/src/ntops/kernels/__init__.py
+@@ -15,6 +15,7 @@ from ntops.kernels import (
+     bitwise_and,
+     bitwise_not,
+     bitwise_or,
++    block_scaled_fp8_mm,
+     bmm,
+     celu,
+     clamp,
+@@ -122,6 +123,7 @@ __all__ = [
+     "rsqrt",
+     "scaled_dot_product_attention",
+     "mxfp4_w4a16_grouped_mm",
++    "block_scaled_fp8_mm",
+     "select_copy",
+     "sgn",
+     "sigmoid",
+diff --git a/src/ntops/kernels/block_scaled_fp8_mm.py b/src/ntops/kernels/block_scaled_fp8_mm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..52ecac3b855699fa2cfbb73777fae881bf737496
+--- /dev/null
++++ b/src/ntops/kernels/block_scaled_fp8_mm.py
+@@ -0,0 +1,189 @@
++import functools
++
++import ninetoothed.language as ntl
++import torch
++from ninetoothed import Tensor
++
++BLOCK_SIZE_M = 16
++BLOCK_SIZE_N = 16
++BLOCK_SIZE_K = 32
++
++
++def _arrange_mat_a(mat_a, output_arranged, block_size_m, block_size_k):
++    arranged = mat_a.tile((1, block_size_m, block_size_k))
++    arranged = arranged.tile((1, 1, -1))
++    arranged = arranged.expand((-1, -1, output_arranged.shape[-1]))
++    arranged.dtype = arranged.dtype.squeeze((0, 1))
++    arranged.dtype.dtype = arranged.dtype.dtype.squeeze(0)
++    return arranged
++
++
++def _arrange_mat_b(mat_b, output_arranged, block_size_n, block_size_k):
++    arranged = mat_b.tile((1, block_size_k, block_size_n))
++    arranged = arranged.tile((1, -1, 1))
++    arranged = arranged.expand((-1, output_arranged.shape[-2], -1))
++    arranged.dtype = arranged.dtype.squeeze((0, 2))
++    arranged.dtype.dtype = arranged.dtype.dtype.squeeze(0)
++    return arranged
++
++
++def _arrange_scale_a(scale_a, output_arranged, block_size_m):
++    arranged = scale_a.tile((1, block_size_m, 1))
++    arranged = arranged.tile((1, 1, -1))
++    arranged = arranged.expand((-1, -1, output_arranged.shape[-1]))
++    arranged.dtype = arranged.dtype.squeeze((0, 1))
++    arranged.dtype.dtype = arranged.dtype.dtype.squeeze(0)
++    return arranged
++
++
++def _arrange_scale_b(scale_b, output_arranged, block_size_n):
++    arranged = scale_b.tile((1, 1, block_size_n))
++    arranged = arranged.tile((1, -1, 1))
++    arranged = arranged.expand((-1, output_arranged.shape[-2], -1))
++    arranged.dtype = arranged.dtype.squeeze((0, 2))
++    arranged.dtype.dtype = arranged.dtype.dtype.squeeze(0)
++    return arranged
++
++
++def arrangement(
++    mat_a,
++    mat_b,
++    scale_a,
++    scale_b,
++    output,
++    block_size_m=BLOCK_SIZE_M,
++    block_size_n=BLOCK_SIZE_N,
++    block_size_k=BLOCK_SIZE_K,
++):
++    output_arranged = output.tile((1, block_size_m, block_size_n))
++    output_arranged.dtype = output_arranged.dtype.squeeze(0)
++
++    return (
++        _arrange_mat_a(mat_a, output_arranged, block_size_m, block_size_k),
++        _arrange_mat_b(mat_b, output_arranged, block_size_n, block_size_k),
++        _arrange_scale_a(scale_a, output_arranged, block_size_m),
++        _arrange_scale_b(scale_b, output_arranged, block_size_n),
++        output_arranged,
++    )
++
++
++def arrangement_with_bias(
++    mat_a,
++    mat_b,
++    scale_a,
++    scale_b,
++    bias,
++    output,
++    block_size_m=BLOCK_SIZE_M,
++    block_size_n=BLOCK_SIZE_N,
++    block_size_k=BLOCK_SIZE_K,
++):
++    arranged = arrangement(
++        mat_a,
++        mat_b,
++        scale_a,
++        scale_b,
++        output,
++        block_size_m=block_size_m,
++        block_size_n=block_size_n,
++        block_size_k=block_size_k,
++    )
++    output_arranged = arranged[-1]
++    bias_arranged = bias.tile((1, 1, block_size_n))
++    bias_arranged = bias_arranged.expand((-1, output_arranged.shape[-2], -1))
++    bias_arranged.dtype = bias_arranged.dtype.squeeze((0, 1))
++    return (*arranged[:-1], bias_arranged, output_arranged)
++
++
++def _scaled_dot(mat_a, mat_b, scale_a, scale_b, output, dots_per_scale):
++    accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
++
++    for scale_index in range(scale_a.shape[0]):
++        block_accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
++        for k_offset in range(dots_per_scale):
++            k = scale_index * dots_per_scale + k_offset
++            block_accumulator += ntl.dot(mat_a[k], mat_b[k])
++        scale = (scale_a[scale_index] + 0).to(ntl.float32) * (
++            scale_b[scale_index] + 0
++        ).to(ntl.float32)
++        accumulator += block_accumulator * scale
++
++    return accumulator
++
++
++def _scaled_dot_bf16(mat_a, mat_b, scale_a, scale_b, output, dots_per_scale):
++    accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
++
++    for scale_index in range(scale_a.shape[0]):
++        block_accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
++        for k_offset in range(dots_per_scale):
++            k = scale_index * dots_per_scale + k_offset
++            activation = mat_a[k].to(ntl.bfloat16)
++            weight = mat_b[k].to(ntl.bfloat16)
++            block_accumulator += ntl.dot(activation, weight)
++        scale = (scale_a[scale_index] + 0).to(ntl.float32) * (
++            scale_b[scale_index] + 0
++        ).to(ntl.float32)
++        accumulator += block_accumulator * scale
++
++    return accumulator
++
++
++def block_scaled_fp8_mm_k16(mat_a, mat_b, scale_a, scale_b, output):
++    output = _scaled_dot_bf16(  # noqa: F841
++        mat_a, mat_b, scale_a, scale_b, output, 8
++    )
++
++
++def block_scaled_fp8_mm_k32(mat_a, mat_b, scale_a, scale_b, output):
++    output = _scaled_dot(mat_a, mat_b, scale_a, scale_b, output, 4)  # noqa: F841
++
++
++def block_scaled_fp8_mm_with_bias_k16(mat_a, mat_b, scale_a, scale_b, bias, output):
++    accumulator = _scaled_dot_bf16(mat_a, mat_b, scale_a, scale_b, output, 8)
++    output = accumulator + (bias + 0).to(ntl.float32)  # noqa: F841
++
++
++def block_scaled_fp8_mm_with_bias_k32(mat_a, mat_b, scale_a, scale_b, bias, output):
++    accumulator = _scaled_dot(mat_a, mat_b, scale_a, scale_b, output, 4)
++    output = accumulator + (bias + 0).to(ntl.float32)  # noqa: F841
++
++
++def premake(
++    input_dtype,
++    output_dtype,
++    bias_dtype=None,
++    block_size_m=BLOCK_SIZE_M,
++    block_size_n=BLOCK_SIZE_N,
++    block_size_k=BLOCK_SIZE_K,
++):
++    if block_size_k not in (16, 32):
++        raise ValueError("block_size_k must be 16 or 32")
++
++    has_bias = bias_dtype is not None
++    arrangement_function = arrangement_with_bias if has_bias else arrangement
++    arrangement_ = functools.partial(
++        arrangement_function,
++        block_size_m=block_size_m,
++        block_size_n=block_size_n,
++        block_size_k=block_size_k,
++    )
++    tensors = (
++        Tensor(3, dtype=input_dtype, other=0.0),
++        Tensor(3, dtype=input_dtype, other=0.0),
++        Tensor(3, dtype=torch.float32, other=0.0),
++        Tensor(3, dtype=torch.float32, other=0.0),
++    )
++
++    if has_bias:
++        tensors += (Tensor(3, dtype=bias_dtype, other=0.0),)
++
++    tensors += (Tensor(3, dtype=output_dtype),)
++    applications = {
++        (16, False): block_scaled_fp8_mm_k16,
++        (16, True): block_scaled_fp8_mm_with_bias_k16,
++        (32, False): block_scaled_fp8_mm_k32,
++        (32, True): block_scaled_fp8_mm_with_bias_k32,
++    }
++    application_function = applications[(block_size_k, has_bias)]
++    return arrangement_, application_function, tensors
+diff --git a/src/ntops/torch/__init__.py b/src/ntops/torch/__init__.py
+index 7e6432ac71a8d819ab2f4989d8a5991bbb0dafc1..93216c4c86250e947f107f82676bbe9266cbafe5 100644
+--- a/src/ntops/torch/__init__.py
++++ b/src/ntops/torch/__init__.py
+@@ -14,6 +14,7 @@ from ntops.torch.bincount import bincount
+ from ntops.torch.bitwise_and import bitwise_and
+ from ntops.torch.bitwise_not import bitwise_not
+ from ntops.torch.bitwise_or import bitwise_or
++from ntops.torch.block_scaled_fp8_mm import block_scaled_fp8_mm
+ from ntops.torch.bmm import bmm
+ from ntops.torch.celu import celu
+ from ntops.torch.clamp import clamp
+@@ -128,6 +129,7 @@ __all__ = [
+     "ScalingType",
+     "SwizzleType",
+     "mxfp4_w4a16_grouped_mm",
++    "block_scaled_fp8_mm",
+     "select_copy",
+     "sgn",
+     "sigmoid",
+diff --git a/src/ntops/torch/block_scaled_fp8_mm.py b/src/ntops/torch/block_scaled_fp8_mm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e6105d614aca2135b082260a2f8acfd6694a790
+--- /dev/null
++++ b/src/ntops/torch/block_scaled_fp8_mm.py
+@@ -0,0 +1,299 @@
++import torch
++
++import ntops
++from ntops.torch.mxfp4_w4a16_grouped_mm import ScalingType, SwizzleType
++from ntops.torch.utils import _cached_make
++
++_SCALE_BLOCK_SIZE = 128
++_SUPPORTED_INPUT_DTYPE = torch.float8_e4m3fn
++
++
++def _kernel_launch_config(device):
++    if torch.version.hip is not None:
++        return 32, 1
++
++    is_corex = bool(getattr(torch, "corex", False))
++    has_cuda = torch.version.cuda is not None and torch.cuda.is_available()
++    if not is_corex and has_cuda:
++        capability = torch.cuda.get_device_capability(device)
++        # NVIDIA's native E4M3 Tensor Core path starts at SM89.
++        if capability >= (8, 9):
++            return 32, 4
++
++    return 16, 4
++
++
++def _kernel_tuning_config(device):
++    block_size_k, num_warps = _kernel_launch_config(device)
++    # gfx936 only compiles the one-wave specialization reliably. Multi-wave
++    # candidates crash AMD make_amdgcn, which an in-process tuner cannot catch.
++    return block_size_k, num_warps, 1, 1
++
++
++def _make_kernel(input_dtype, output_dtype, bias_dtype, device):
++    block_size_k, num_warps, num_stages, max_num_configs = _kernel_tuning_config(device)
++    return _cached_make(
++        ntops.kernels.block_scaled_fp8_mm.premake,
++        input_dtype,
++        output_dtype,
++        bias_dtype,
++        block_size_m=16,
++        block_size_n=16,
++        block_size_k=block_size_k,
++        num_warps=num_warps,
++        num_stages=num_stages,
++        max_num_configs=max_num_configs,
++    )
++
++
++def _enum_matches(value, enum_type, member_name):
++    member = getattr(enum_type, member_name)
++    return value == member or getattr(value, "name", None) == member_name
++
++
++def _require_tensor(name, value):
++    if not isinstance(value, torch.Tensor):
++        raise TypeError(f"{name} must be a torch.Tensor")
++
++
++def _unwrap_single_level(name, value):
++    if not isinstance(value, (tuple, list)):
++        return value
++    if len(value) != 1:
++        raise NotImplementedError(f"{name} must contain exactly one level")
++    return value[0]
++
++
++def _is_dense_matrix(value):
++    return value.is_contiguous() or value.t().is_contiguous()
++
++
++def _validate_options(
++    scale_recipe_a,
++    scale_recipe_b,
++    swizzle_a,
++    swizzle_b,
++    output_dtype,
++    contraction_dim,
++    use_fast_accum,
++):
++    if not _enum_matches(scale_recipe_a, ScalingType, "BlockWise1x128"):
++        raise NotImplementedError("scale_recipe_a must be ScalingType.BlockWise1x128")
++    if not (
++        _enum_matches(scale_recipe_b, ScalingType, "BlockWise1x128")
++        or _enum_matches(scale_recipe_b, ScalingType, "BlockWise128x128")
++    ):
++        raise NotImplementedError(
++            "scale_recipe_b must be ScalingType.BlockWise1x128 or "
++            "ScalingType.BlockWise128x128"
++        )
++    for name, value in (("swizzle_a", swizzle_a), ("swizzle_b", swizzle_b)):
++        if value is not None and not _enum_matches(value, SwizzleType, "NO_SWIZZLE"):
++            raise NotImplementedError(f"{name} must be SwizzleType.NO_SWIZZLE")
++    if output_dtype is None:
++        output_dtype = torch.bfloat16
++    if output_dtype not in (torch.bfloat16, torch.float16, torch.float32):
++        raise ValueError(
++            "output_dtype must be torch.bfloat16, torch.float16, or torch.float32"
++        )
++    if contraction_dim not in (None, (), []):
++        raise NotImplementedError("contraction_dim is not supported")
++    if use_fast_accum:
++        raise NotImplementedError("use_fast_accum=True is not supported")
++    return output_dtype
++
++
++def _validate_inputs(mat_a, mat_b, scale_a, scale_b, scale_recipe_b, bias):
++    for name, value in (
++        ("mat_a", mat_a),
++        ("mat_b", mat_b),
++        ("scale_a", scale_a),
++        ("scale_b", scale_b),
++    ):
++        _require_tensor(name, value)
++
++    if mat_a.dtype != _SUPPORTED_INPUT_DTYPE or mat_b.dtype != _SUPPORTED_INPUT_DTYPE:
++        raise TypeError("mat_a and mat_b must have dtype torch.float8_e4m3fn")
++    if scale_a.dtype != torch.float32 or scale_b.dtype != torch.float32:
++        raise TypeError("scale_a and scale_b must have dtype torch.float32")
++    if mat_a.ndim != 2 or mat_b.ndim != 2:
++        raise ValueError("mat_a and mat_b must both be 2D tensors")
++    if scale_a.ndim != 2 or scale_b.ndim != 2:
++        raise ValueError("scale_a and scale_b must both be 2D tensors")
++    if not mat_a.is_contiguous():
++        raise ValueError("mat_a must be row-major contiguous")
++    if not mat_b.t().is_contiguous():
++        raise ValueError("mat_b must be column-major (a transposed contiguous matrix)")
++    if not _is_dense_matrix(scale_a) or not _is_dense_matrix(scale_b):
++        raise ValueError(
++            "scale_a and scale_b must have a dense row- or column-major layout"
++        )
++
++    m, k = mat_a.shape
++    mat_b_k, n = mat_b.shape
++    if mat_b_k != k:
++        raise ValueError(
++            f"mat_a.shape[1] must equal mat_b.shape[0], got {k} and {mat_b_k}"
++        )
++    if k == 0 or k % _SCALE_BLOCK_SIZE != 0:
++        raise ValueError("K must be a positive multiple of 128")
++    if n % _SCALE_BLOCK_SIZE != 0:
++        raise ValueError("N must be a multiple of 128")
++
++    k_blocks = k // _SCALE_BLOCK_SIZE
++    n_blocks = n // _SCALE_BLOCK_SIZE
++    if scale_a.shape != (m, k_blocks):
++        raise ValueError(
++            f"scale_a must have shape {(m, k_blocks)}, got {tuple(scale_a.shape)}"
++        )
++
++    b_uses_1x128 = _enum_matches(scale_recipe_b, ScalingType, "BlockWise1x128")
++    if b_uses_1x128:
++        expected_scale_b_shape = (n, k_blocks)
++        if scale_b.shape != expected_scale_b_shape:
++            raise ValueError(
++                f"scale_b must have shape {expected_scale_b_shape}, "
++                f"got {tuple(scale_b.shape)}"
++            )
++    else:
++        padded_k_blocks = ((k_blocks + 3) // 4) * 4
++        valid_shapes = ((k_blocks, n_blocks), (padded_k_blocks, n_blocks))
++        if scale_b.shape not in valid_shapes:
++            raise ValueError(
++                "scale_b must have shape "
++                f"{valid_shapes[0]} or padded shape {valid_shapes[1]}, "
++                f"got {tuple(scale_b.shape)}"
++            )
++
++    device = mat_a.device
++    if any(value.device != device for value in (mat_b, scale_a, scale_b)):
++        raise ValueError(
++            "mat_a, mat_b, scale_a, and scale_b must be on the same device"
++        )
++
++    if bias is not None:
++        _require_tensor("bias", bias)
++        if bias.device != device:
++            raise ValueError("bias must be on the same device as the inputs")
++        if bias.dtype not in (torch.bfloat16, torch.float16, torch.float32):
++            raise TypeError(
++                "bias must have dtype torch.bfloat16, torch.float16, or torch.float32"
++            )
++        if bias.shape != (n,):
++            raise ValueError(f"bias must have shape {(n,)}, got {tuple(bias.shape)}")
++        if not bias.is_contiguous():
++            raise ValueError("bias must be contiguous")
++
++    return m, n, k_blocks, n_blocks, b_uses_1x128
++
++
++def _group_views(
++    mat_a,
++    mat_b,
++    scale_a,
++    scale_b,
++    output,
++    bias,
++    k_blocks,
++    n_blocks,
++    b_uses_1x128,
++):
++    m, k = mat_a.shape
++    mat_a_groups = mat_a.unsqueeze(0).expand(n_blocks, -1, -1)
++    mat_b_groups = mat_b.t().reshape(n_blocks, _SCALE_BLOCK_SIZE, k)
++    mat_b_groups = mat_b_groups.transpose(-2, -1)
++    scale_a_groups = scale_a.unsqueeze(0).expand(n_blocks, -1, -1)
++
++    if b_uses_1x128:
++        scale_b_groups = scale_b.reshape(n_blocks, _SCALE_BLOCK_SIZE, k_blocks).permute(
++            0, 2, 1
++        )
++    else:
++        scale_b_groups = scale_b[:k_blocks].t().unsqueeze(-1)
++        scale_b_groups = scale_b_groups.expand(-1, -1, _SCALE_BLOCK_SIZE)
++
++    output_groups = output.view(m, n_blocks, _SCALE_BLOCK_SIZE).permute(1, 0, 2)
++    bias_groups = None
++    if bias is not None:
++        bias_groups = bias.view(n_blocks, 1, _SCALE_BLOCK_SIZE)
++
++    return (
++        mat_a_groups,
++        mat_b_groups,
++        scale_a_groups,
++        scale_b_groups,
++        bias_groups,
++        output_groups,
++    )
++
++
++def block_scaled_fp8_mm(
++    mat_a,
++    mat_b,
++    scale_a,
++    scale_recipe_a,
++    scale_b,
++    scale_recipe_b,
++    swizzle_a=None,
++    swizzle_b=None,
++    bias=None,
++    output_dtype=torch.bfloat16,
++    contraction_dim=(),
++    use_fast_accum=False,
++):
++    """Block-scaled FP8 matrix multiplication for LLM projections."""
++    scale_a = _unwrap_single_level("scale_a", scale_a)
++    scale_recipe_a = _unwrap_single_level("scale_recipe_a", scale_recipe_a)
++    scale_b = _unwrap_single_level("scale_b", scale_b)
++    scale_recipe_b = _unwrap_single_level("scale_recipe_b", scale_recipe_b)
++    swizzle_a = _unwrap_single_level("swizzle_a", swizzle_a)
++    swizzle_b = _unwrap_single_level("swizzle_b", swizzle_b)
++
++    output_dtype = _validate_options(
++        scale_recipe_a,
++        scale_recipe_b,
++        swizzle_a,
++        swizzle_b,
++        output_dtype,
++        contraction_dim,
++        use_fast_accum,
++    )
++    m, n, k_blocks, n_blocks, b_uses_1x128 = _validate_inputs(
++        mat_a, mat_b, scale_a, scale_b, scale_recipe_b, bias
++    )
++    output = torch.empty((m, n), dtype=output_dtype, device=mat_a.device)
++    if output.numel() == 0:
++        return output
++
++    grouped = _group_views(
++        mat_a,
++        mat_b,
++        scale_a,
++        scale_b,
++        output,
++        bias,
++        k_blocks,
++        n_blocks,
++        b_uses_1x128,
++    )
++    (
++        mat_a_groups,
++        mat_b_groups,
++        scale_a_groups,
++        scale_b_groups,
++        bias_groups,
++        output_groups,
++    ) = grouped
++
++    kernel = _make_kernel(
++        mat_a.dtype,
++        output_dtype,
++        bias.dtype if bias is not None else None,
++        mat_a.device,
++    )
++    arguments = (mat_a_groups, mat_b_groups, scale_a_groups, scale_b_groups)
++    if bias_groups is None:
++        kernel(*arguments, output_groups)
++    else:
++        kernel(*arguments, bias_groups, output_groups)
++    return output
+diff --git a/tests/test_block_scaled_fp8_mm.py b/tests/test_block_scaled_fp8_mm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..74c25267d911221e0c8bf617a9f4c8956c3999be
+--- /dev/null
++++ b/tests/test_block_scaled_fp8_mm.py
+@@ -0,0 +1,322 @@
++import importlib
++import inspect
++import pathlib
++
++import ninetoothed
++import pytest
++import torch
++import torch.nn.functional as F
++
++import ntops
++
++skip_if_cuda_is_unavailable = pytest.mark.skipif(
++    not torch.cuda.is_available(),
++    reason="CUDA-compatible accelerator is unavailable",
++)
++
++
++def _column_major(value):
++    return value.t().contiguous().t()
++
++
++def _make_inputs(m, n, k, recipe_b, output_dtype=torch.bfloat16, bias=False):
++    device = "cuda"
++    k_blocks = k // 128
++    n_blocks = n // 128
++    mat_a = torch.randn((m, k), device=device).clamp(-3, 3).to(torch.float8_e4m3fn)
++    weight = torch.randn((n, k), device=device).clamp(-3, 3).to(torch.float8_e4m3fn)
++    mat_b = weight.t()
++    scale_a_logical = torch.rand((m, k_blocks), device=device) + 0.25
++    scale_a = _column_major(scale_a_logical)
++
++    if recipe_b == ntops.torch.ScalingType.BlockWise1x128:
++        scale_b_logical = torch.rand((n, k_blocks), device=device) + 0.25
++        scale_b = _column_major(scale_b_logical)
++        weight_dequantized = (
++            weight.float().reshape(n, k_blocks, 128) * scale_b_logical[..., None]
++        ).reshape(n, k)
++    else:
++        scale_b_logical = torch.rand((n_blocks, k_blocks), device=device) + 0.25
++        padded_k_blocks = ((k_blocks + 3) // 4) * 4
++        scale_b_padded = F.pad(scale_b_logical, (0, padded_k_blocks - k_blocks))
++        scale_b = scale_b_padded.t()
++        weight_dequantized = (
++            weight.float().reshape(n_blocks, 128, k_blocks, 128)
++            * scale_b_logical[:, None, :, None]
++        ).reshape(n, k)
++
++    mat_a_dequantized = (
++        mat_a.float().reshape(m, k_blocks, 128) * scale_a_logical[..., None]
++    ).reshape(m, k)
++    bias_value = None
++    if bias:
++        bias_value = torch.randn((n,), device=device, dtype=output_dtype)
++    expected = mat_a_dequantized @ weight_dequantized.t()
++    if bias_value is not None:
++        expected = expected + bias_value.float()
++    return mat_a, mat_b, scale_a, scale_b, bias_value, expected.to(output_dtype)
++
++
++def _block_scaled_fp8_mm(mat_a, mat_b, scale_a, scale_b, recipe_b, **kwargs):
++    return ntops.torch.block_scaled_fp8_mm(
++        mat_a,
++        mat_b,
++        scale_a,
++        ntops.torch.ScalingType.BlockWise1x128,
++        scale_b,
++        recipe_b,
++        **kwargs,
++    )
++
++
++@pytest.mark.parametrize(
++    ("hip_version", "is_corex", "cuda_version", "capability", "expected"),
++    (
++        ("6.3", False, None, None, (32, 1)),
++        (None, True, "10.2", (9, 0), (16, 4)),
++        (None, False, "12.4", (8, 9), (32, 4)),
++        (None, False, "12.4", (9, 0), (32, 4)),
++        (None, False, "12.4", (8, 6), (16, 4)),
++        (None, False, None, None, (16, 4)),
++    ),
++)
++def test_block_scaled_fp8_mm_selects_dot_path_by_backend_capability(
++    monkeypatch,
++    hip_version,
++    is_corex,
++    cuda_version,
++    capability,
++    expected,
++):
++    module = importlib.import_module("ntops.torch.block_scaled_fp8_mm")
++    monkeypatch.setattr(torch.version, "hip", hip_version)
++    monkeypatch.setattr(torch.version, "cuda", cuda_version)
++    monkeypatch.setattr(torch, "corex", is_corex, raising=False)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_version is not None)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_capability",
++        lambda device: capability,
++    )
++
++    assert module._kernel_launch_config(torch.device("cuda")) == expected
++
++
++def test_block_scaled_fp8_mm_keeps_fixed_hip_config(monkeypatch):
++    module = importlib.import_module("ntops.torch.block_scaled_fp8_mm")
++    monkeypatch.setattr(torch.version, "hip", "6.3")
++
++    assert module._kernel_tuning_config(torch.device("cuda")) == (32, 1, 1, 1)
++
++
++def test_block_scaled_fp8_mm_keeps_fixed_non_hip_config(monkeypatch):
++    module = importlib.import_module("ntops.torch.block_scaled_fp8_mm")
++    monkeypatch.setattr(torch.version, "hip", None)
++    monkeypatch.setattr(torch.version, "cuda", None)
++    monkeypatch.setattr(torch, "corex", True, raising=False)
++
++    assert module._kernel_tuning_config(torch.device("cuda")) == (16, 4, 1, 1)
++
++
++@skip_if_cuda_is_unavailable
++@pytest.mark.parametrize(
++    "recipe_b",
++    (
++        ntops.torch.ScalingType.BlockWise1x128,
++        ntops.torch.ScalingType.BlockWise128x128,
++    ),
++)
++def test_block_scaled_fp8_mm_block_fp8_numerics(recipe_b):
++    torch.manual_seed(0)
++    has_bias = recipe_b == ntops.torch.ScalingType.BlockWise128x128
++    inputs = _make_inputs(17, 256, 256, recipe_b, bias=has_bias)
++    mat_a, mat_b, scale_a, scale_b, bias, expected = inputs
++    output = _block_scaled_fp8_mm(mat_a, mat_b, scale_a, scale_b, recipe_b, bias=bias)
++
++    assert output.shape == expected.shape
++    assert output.dtype == torch.bfloat16
++    torch.testing.assert_close(output, expected, rtol=0.03, atol=0.125)
++
++
++@skip_if_cuda_is_unavailable
++def test_block_scaled_fp8_mm_attention_decode_with_bias_and_fp32_output():
++    torch.manual_seed(1)
++    recipe_b = ntops.torch.ScalingType.BlockWise128x128
++    inputs = _make_inputs(1, 128, 128, recipe_b, torch.float32, bias=True)
++    mat_a, mat_b, scale_a, scale_b, bias, expected = inputs
++    output = _block_scaled_fp8_mm(
++        mat_a,
++        mat_b,
++        [scale_a],
++        [scale_b],
++        recipe_b,
++        bias=bias,
++        output_dtype=torch.float32,
++        swizzle_a=[ntops.torch.SwizzleType.NO_SWIZZLE],
++        swizzle_b=ntops.torch.SwizzleType.NO_SWIZZLE,
++    )
++
++    assert output.dtype == torch.float32
++    torch.testing.assert_close(output, expected, rtol=0.01, atol=0.1)
++
++
++@skip_if_cuda_is_unavailable
++def test_block_scaled_fp8_mm_covers_the_full_128_element_scale_block():
++    recipe_a = ntops.torch.ScalingType.BlockWise1x128
++    recipe_b = ntops.torch.ScalingType.BlockWise128x128
++    mat_a = torch.zeros((1, 4, 32), device="cuda")
++    mat_a[:, :, 16:] = 1
++    mat_a = mat_a.reshape(1, 128).to(torch.float8_e4m3fn)
++    column_values = torch.arange(128, device="cuda") % 7 - 3
++    weight = column_values[:, None].expand(-1, 128)
++    mat_b = weight.to(torch.float8_e4m3fn).t()
++    scale_a = torch.ones((1, 1), device="cuda")
++    scale_b = torch.ones((1, 1), device="cuda")
++
++    output = ntops.torch.block_scaled_fp8_mm(
++        mat_a,
++        mat_b,
++        scale_a,
++        recipe_a,
++        scale_b,
++        recipe_b,
++        output_dtype=torch.float32,
++    )
++
++    expected = (column_values * 64).to(torch.float32).unsqueeze(0)
++    torch.testing.assert_close(output, expected)
++
++
++def _cpu_inputs(m=2, n=128, k=128):
++    mat_a = torch.empty((m, k), dtype=torch.float8_e4m3fn)
++    mat_b = torch.empty((n, k), dtype=torch.float8_e4m3fn).t()
++    scale_a = _column_major(torch.ones((m, k // 128)))
++    scale_b = torch.ones((k // 128, n // 128))
++    return mat_a, mat_b, scale_a, scale_b
++
++
++def test_block_scaled_fp8_mm_public_name_and_signature():
++    expected = (
++        "mat_a",
++        "mat_b",
++        "scale_a",
++        "scale_recipe_a",
++        "scale_b",
++        "scale_recipe_b",
++        "swizzle_a",
++        "swizzle_b",
++        "bias",
++        "output_dtype",
++        "contraction_dim",
++        "use_fast_accum",
++    )
++    assert not hasattr(ntops.torch, "scaled_mm")
++    assert (
++        tuple(inspect.signature(ntops.torch.block_scaled_fp8_mm).parameters) == expected
++    )
++
++
++def test_block_scaled_fp8_mm_accepts_list_api_and_empty_m():
++    mat_a, mat_b, scale_a, scale_b = _cpu_inputs(m=0)
++    output = ntops.torch.block_scaled_fp8_mm(
++        mat_a,
++        mat_b,
++        [scale_a],
++        [ntops.torch.ScalingType.BlockWise1x128],
++        [scale_b],
++        [ntops.torch.ScalingType.BlockWise128x128],
++        swizzle_a=[ntops.torch.SwizzleType.NO_SWIZZLE],
++        swizzle_b=[ntops.torch.SwizzleType.NO_SWIZZLE],
++        output_dtype=None,
++        contraction_dim=[],
++    )
++    assert output.shape == (0, mat_b.shape[1])
++    assert output.dtype == torch.bfloat16
++
++
++@pytest.mark.parametrize(
++    ("argument", "value", "error"),
++    (
++        (
++            "scale_recipe_a",
++            ntops.torch.ScalingType.TensorWise,
++            NotImplementedError,
++        ),
++        (
++            "scale_recipe_b",
++            ntops.torch.ScalingType.RowWise,
++            NotImplementedError,
++        ),
++        (
++            "swizzle_a",
++            ntops.torch.SwizzleType.SWIZZLE_32_4_4,
++            NotImplementedError,
++        ),
++        (
++            "scale_recipe_b",
++            [
++                ntops.torch.ScalingType.BlockWise128x128,
++                ntops.torch.ScalingType.BlockWise128x128,
++            ],
++            NotImplementedError,
++        ),
++        ("output_dtype", torch.int32, ValueError),
++        ("contraction_dim", (1,), NotImplementedError),
++        ("use_fast_accum", True, NotImplementedError),
++    ),
++)
++def test_block_scaled_fp8_mm_rejects_unsupported_options(argument, value, error):
++    mat_a, mat_b, scale_a, scale_b = _cpu_inputs()
++    arguments = {
++        "scale_recipe_a": ntops.torch.ScalingType.BlockWise1x128,
++        "scale_recipe_b": ntops.torch.ScalingType.BlockWise128x128,
++    }
++    arguments[argument] = value
++    with pytest.raises(error):
++        ntops.torch.block_scaled_fp8_mm(
++            mat_a, mat_b, scale_a, scale_b=scale_b, **arguments
++        )
++
++
++def test_block_scaled_fp8_mm_validates_shapes_dtypes_and_layouts():
++    mat_a, mat_b, scale_a, scale_b = _cpu_inputs()
++    recipe_b = ntops.torch.ScalingType.BlockWise128x128
++
++    with pytest.raises(TypeError, match="float8_e4m3fn"):
++        _block_scaled_fp8_mm(mat_a.float(), mat_b, scale_a, scale_b, recipe_b)
++    with pytest.raises(ValueError, match="scale_a must have shape"):
++        _block_scaled_fp8_mm(mat_a, mat_b, scale_a[:, :0], scale_b, recipe_b)
++    with pytest.raises(ValueError, match="column-major"):
++        _block_scaled_fp8_mm(mat_a, mat_b.contiguous(), scale_a, scale_b, recipe_b)
++    bad_n = torch.empty((129, 128), dtype=torch.float8_e4m3fn).t()
++    with pytest.raises(ValueError, match="N must be a multiple"):
++        _block_scaled_fp8_mm(mat_a, bad_n, scale_a, scale_b, recipe_b)
++
++
++def _generated_kernel_source():
++    kernel = ninetoothed.make(
++        *ntops.kernels.block_scaled_fp8_mm.premake(torch.float8_e4m3fn, torch.bfloat16),
++        num_warps=1,
++        num_stages=1,
++        max_num_configs=1,
++    )
++    if hasattr(kernel, "_compilation"):
++        sources = (
++            value
++            for name, value in kernel._compilation.artifact.sources.items()
++            if name.endswith(".py")
++        )
++        return "\n".join(str(value) for value in sources)
++    return pathlib.Path(kernel._source).read_text()
++
++
++def test_block_scaled_fp8_mm_lowers_to_portable_fp8_dot():
++    source = _generated_kernel_source()
++    dot_count = source.count("tl.dot(") + source.count("triton.language.dot(")
++    assert dot_count == 1
++    assert (
++        "def block_scaled_fp8_mm_k32(" in source
++        or "def block_scaled_fp8_mm_k32_kernel(" in source
++    )
++    assert "dot_scaled" not in source
++    assert "ntl." not in source

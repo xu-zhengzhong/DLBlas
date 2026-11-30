@@ -1,0 +1,12 @@
+# ntops 源码、补丁基线、原始交付提交与各模式还原后的 Git 树
+ntops.url https://github.com/xu-zhengzhong/ntops.git
+ntops.ref refs/heads/kernelswift-competition-tuolajilatuo
+ntops.base 97e32090df847db75f1dc48372b57594517b429d
+ntops.verified_commit d322c2f9e92454e9d83b600c204623d58346dab1
+ntops.all.tree c783e97e223a5f0c55763752fdf9d35ccbd0ff21
+ntops.T1.tree c38cc36d8108ca221c235002a353f2b08bb8467a
+ntops.T2.tree 0e3644f26d329a27779275b4b3d6d92caf21c1cd
+ntops.T3.tree dee16876d4b3ebff22e8aa2016c622b4183cfec5
+ntops.T4.tree b76f732e5b661ff42338c7c7f823b2dd7761aa27
+# 原始构建与评测说明声明的发布包依赖
+ninetoothed.requirement ninetoothed>=0.16.0

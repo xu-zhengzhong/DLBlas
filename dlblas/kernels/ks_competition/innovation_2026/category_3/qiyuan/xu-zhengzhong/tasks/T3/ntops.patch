@@ -1,0 +1,544 @@
+diff --git a/benchmarks/bench_rms_norm_gated.py b/benchmarks/bench_rms_norm_gated.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..50b3d210f5f7802c1bde86b2c9d94b01c6bb6581
+--- /dev/null
++++ b/benchmarks/bench_rms_norm_gated.py
+@@ -0,0 +1,103 @@
++"""Benchmark the autotuned RMSNormGated implementation."""
++
++import torch
++import torch.nn.functional as F
++from _benchmark import benchmark_mean, selected_config
++
++import ntops
++from ntops.torch.utils import _cached_make
++
++DEVICE = "cuda"
++DTYPE = torch.bfloat16
++HIDDEN_SIZE = 128
++LOCAL_VALUE_HEADS = 8  # Qwen3-Next: 32 value heads with TP=4.
++EPS = 1e-5
++BLOCK_SIZE = 128
++AUTOTUNE_WARPS = (1, 2, 4, 8)
++AUTOTUNE_STAGES = (1, 2)
++MAX_NUM_CONFIGS = 8
++
++
++def pytorch_reference(input, z, weight):
++    x = input.float()
++    gate = F.silu(z.float())
++    output = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + EPS)
++    return (output * weight.float() * gate).to(input.dtype)
++
++
++def _kernel_handle(input, z, weight):
++    return _cached_make(
++        ntops.kernels.rms_norm_gated.premake,
++        input.ndim,
++        HIDDEN_SIZE,
++        None,
++        True,
++        "silu",
++        input_dtype=input.dtype,
++        gate_dtype=z.dtype,
++        weight_dtype=weight.dtype,
++        output_dtype=input.dtype,
++        block_size=BLOCK_SIZE,
++        has_gate=True,
++        num_warps=AUTOTUNE_WARPS,
++        num_stages=AUTOTUNE_STAGES,
++        max_num_configs=MAX_NUM_CONFIGS,
++    )
++
++
++def main():
++    if not torch.cuda.is_available():
++        raise RuntimeError("CUDA is required for this benchmark")
++
++    print(f"torch={torch.__version__}")
++    print(f"device={torch.cuda.get_device_name()}")
++    print(
++        "scenario,tokens,rows,hidden,dtype,best_num_warps,best_num_stages,"
++        "autotuned_mean_us,pytorch_mean_us,"
++        "speedup_vs_pytorch,max_abs_error"
++    )
++
++    scenarios = (
++        ("decode", 1),
++        ("concurrent_decode", 10),
++        ("prefill_2048", 2048),
++    )
++    for name, num_tokens in scenarios:
++        rows = num_tokens * LOCAL_VALUE_HEADS
++        input = torch.randn((rows, HIDDEN_SIZE), device=DEVICE, dtype=DTYPE)
++        z = torch.randn_like(input)
++        weight = torch.randn(HIDDEN_SIZE, device=DEVICE, dtype=torch.float32)
++
++        def autotuned_function():
++            return ntops.torch.rms_norm_gated(
++                input,
++                z,
++                weight,
++                eps=EPS,
++                norm_before_gate=True,
++                activation="silu",
++            )
++
++        def pytorch_function():
++            return pytorch_reference(input, z, weight)
++
++        with torch.inference_mode():
++            autotuned_output = autotuned_function()
++            pytorch_output = pytorch_function()
++            torch.cuda.synchronize()
++            max_abs_error = (
++                (autotuned_output.float() - pytorch_output.float()).abs().max().item()
++            )
++
++        warps, stages = selected_config(_kernel_handle(input, z, weight))
++        autotuned_mean = benchmark_mean(autotuned_function)
++        pytorch_mean = benchmark_mean(pytorch_function)
++        print(
++            f"{name},{num_tokens},{rows},{HIDDEN_SIZE},{DTYPE},"
++            f"{warps},{stages},{autotuned_mean:.3f},{pytorch_mean:.3f},"
++            f"{pytorch_mean / autotuned_mean:.3f},{max_abs_error:.6f}"
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/ntops/kernels/__init__.py b/src/ntops/kernels/__init__.py
+index 3167b4dc723de9142cbac26b07a77e152d720946..c673646d9571b21fdd37871ee1f7d92b692763e3 100644
+--- a/src/ntops/kernels/__init__.py
++++ b/src/ntops/kernels/__init__.py
+@@ -56,6 +56,7 @@ from ntops.kernels import (
+     quantile,
+     relu,
+     rms_norm,
++    rms_norm_gated,
+     rot90,
+     rotary_position_embedding,
+     round,
+@@ -115,6 +116,7 @@ __all__ = [
+     "quantile",
+     "relu",
+     "rms_norm",
++    "rms_norm_gated",
+     "rot90",
+     "rotary_position_embedding",
+     "round",
+diff --git a/src/ntops/kernels/rms_norm_gated.py b/src/ntops/kernels/rms_norm_gated.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbcfec9a8ea29cbf9bb64efef39c0c0c099e92f8
+--- /dev/null
++++ b/src/ntops/kernels/rms_norm_gated.py
+@@ -0,0 +1,185 @@
++import functools
++
++import ninetoothed
++import ninetoothed.language as ntl
++from ninetoothed import Tensor
++
++
++def _silu(gate):
++    return gate / (1 + ntl.exp(-gate))
++
++
++def _sigmoid(gate):
++    return 1 / (1 + ntl.exp(-gate))
++
++
++def _arrange_last_dim(tensor, block_size):
++    # Keep each row in one program so the RMS reduction is local.
++    tile_shape = (1,) * (tensor.ndim - 1) + (block_size,)
++    return tensor.tile(tile_shape)
++
++
++def _arrange_group(tensor, group_size):
++    return tensor.flatten().tile((group_size,))
++
++
++def arrangement(
++    input,
++    gate,
++    weight,
++    eps,
++    output,
++    num_normalized_elements,
++    group_size=None,
++    block_size=128,
++):
++    if group_size is None:
++        input, gate, weight, output = (
++            _arrange_last_dim(tensor, block_size)
++            for tensor in (input, gate, weight, output)
++        )
++    else:
++        input, gate, weight, output = (
++            _arrange_group(tensor, group_size)
++            for tensor in (input, gate, weight, output)
++        )
++
++    return input, gate, weight, eps, output, num_normalized_elements
++
++
++def arrangement_no_gate(
++    input,
++    weight,
++    eps,
++    output,
++    num_normalized_elements,
++    group_size=None,
++    block_size=128,
++):
++    if group_size is None:
++        input, weight, output = (
++            _arrange_last_dim(tensor, block_size) for tensor in (input, weight, output)
++        )
++    else:
++        input, weight, output = (
++            _arrange_group(tensor, group_size) for tensor in (input, weight, output)
++        )
++
++    return input, weight, eps, output, num_normalized_elements
++
++
++def application_silu_before(input, gate, weight, eps, output, num_normalized_elements):
++    input_f32 = (input + 0).to(ntl.float32)
++    gate_f32 = (gate + 0).to(ntl.float32)
++    weight_f32 = (weight + 0).to(ntl.float32)
++    rms_value = ntl.sqrt(ntl.sum(input_f32 * input_f32) / num_normalized_elements + eps)
++    output = input_f32 / rms_value * weight_f32 * _silu(gate_f32)  # noqa: F841
++
++
++def application_silu_after(input, gate, weight, eps, output, num_normalized_elements):
++    input_f32 = (input + 0).to(ntl.float32)
++    gate_f32 = (gate + 0).to(ntl.float32)
++    weight_f32 = (weight + 0).to(ntl.float32)
++    gated = input_f32 * _silu(gate_f32)
++    rms_value = ntl.sqrt(ntl.sum(gated * gated) / num_normalized_elements + eps)
++    output = gated / rms_value * weight_f32  # noqa: F841
++
++
++def application_sigmoid_before(
++    input, gate, weight, eps, output, num_normalized_elements
++):
++    input_f32 = (input + 0).to(ntl.float32)
++    gate_f32 = (gate + 0).to(ntl.float32)
++    weight_f32 = (weight + 0).to(ntl.float32)
++    rms_value = ntl.sqrt(ntl.sum(input_f32 * input_f32) / num_normalized_elements + eps)
++    output = (  # noqa: F841
++        input_f32 / rms_value * weight_f32 * _sigmoid(gate_f32)
++    )
++
++
++def application_sigmoid_after(
++    input, gate, weight, eps, output, num_normalized_elements
++):
++    input_f32 = (input + 0).to(ntl.float32)
++    gate_f32 = (gate + 0).to(ntl.float32)
++    weight_f32 = (weight + 0).to(ntl.float32)
++    gated = input_f32 * _sigmoid(gate_f32)
++    rms_value = ntl.sqrt(ntl.sum(gated * gated) / num_normalized_elements + eps)
++    output = gated / rms_value * weight_f32  # noqa: F841
++
++
++def application_no_gate(input, weight, eps, output, num_normalized_elements):
++    input_f32 = (input + 0).to(ntl.float32)
++    weight_f32 = (weight + 0).to(ntl.float32)
++    rms_value = ntl.sqrt(ntl.sum(input_f32 * input_f32) / num_normalized_elements + eps)
++    output = input_f32 / rms_value * weight_f32  # noqa: F841
++
++
++def premake(
++    ndim,
++    hidden_size,
++    group_size=None,
++    norm_before_gate=True,
++    activation="silu",
++    dtype=None,
++    input_dtype=None,
++    gate_dtype=None,
++    weight_dtype=None,
++    output_dtype=None,
++    block_size=128,
++    has_gate=True,
++):
++    if activation not in ("silu", "sigmoid", "swish"):
++        raise ValueError("activation must be one of 'silu', 'sigmoid', or 'swish'")
++    if dtype is not None:
++        input_dtype = input_dtype or dtype
++        gate_dtype = gate_dtype or dtype
++        weight_dtype = weight_dtype or dtype
++        output_dtype = output_dtype or dtype
++    if block_size is None:
++        block_size = 128
++
++    tensor_shape = (None,) * (ndim - 1) + (hidden_size,)
++
++    if has_gate:
++        arrangement_ = functools.partial(
++            arrangement,
++            group_size=group_size,
++            block_size=max(block_size, hidden_size),
++        )
++        tensors = (
++            Tensor(shape=tensor_shape, other=0, dtype=input_dtype),
++            Tensor(shape=tensor_shape, other=0, dtype=gate_dtype),
++            Tensor(shape=tensor_shape, dtype=weight_dtype),
++            Tensor(0, dtype=ninetoothed.float64),
++            Tensor(shape=tensor_shape, dtype=output_dtype),
++            Tensor(0, dtype=ninetoothed.float64),
++        )
++    else:
++        arrangement_ = functools.partial(
++            arrangement_no_gate,
++            group_size=group_size,
++            block_size=max(block_size, hidden_size),
++        )
++        tensors = (
++            Tensor(shape=tensor_shape, other=0, dtype=input_dtype),
++            Tensor(shape=tensor_shape, dtype=weight_dtype),
++            Tensor(0, dtype=ninetoothed.float64),
++            Tensor(shape=tensor_shape, dtype=output_dtype),
++            Tensor(0, dtype=ninetoothed.float64),
++        )
++
++    if not has_gate:
++        application = application_no_gate
++    elif activation == "sigmoid":
++        application = (
++            application_sigmoid_before
++            if norm_before_gate
++            else application_sigmoid_after
++        )
++    else:
++        application = (
++            application_silu_before if norm_before_gate else application_silu_after
++        )
++
++    return arrangement_, application, tensors
+diff --git a/src/ntops/torch/__init__.py b/src/ntops/torch/__init__.py
+index 090397138b027cc9b2fdeb44e315c7faa32fe38f..3b9f4bdce3d43246e86e7f9d8bcce39cc123f7fd 100644
+--- a/src/ntops/torch/__init__.py
++++ b/src/ntops/torch/__init__.py
+@@ -56,6 +56,7 @@ from ntops.torch.pow import pow
+ from ntops.torch.quantile import quantile
+ from ntops.torch.relu import relu
+ from ntops.torch.rms_norm import rms_norm
++from ntops.torch.rms_norm_gated import rms_norm_gated
+ from ntops.torch.rot90 import rot90
+ from ntops.torch.rotary_position_embedding import rotary_position_embedding
+ from ntops.torch.round import round
+@@ -115,6 +116,7 @@ __all__ = [
+     "quantile",
+     "relu",
+     "rms_norm",
++    "rms_norm_gated",
+     "rot90",
+     "rotary_position_embedding",
+     "round",
+diff --git a/src/ntops/torch/rms_norm_gated.py b/src/ntops/torch/rms_norm_gated.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..be8e0f78690961a73c5b57206b88fcd4012c92cd
+--- /dev/null
++++ b/src/ntops/torch/rms_norm_gated.py
+@@ -0,0 +1,81 @@
++import torch
++
++import ntops
++from ntops.torch.utils import _cached_make
++
++
++def rms_norm_gated(
++    input,
++    z=None,
++    weight=None,
++    eps=1e-5,
++    group_size=None,
++    norm_before_gate=False,
++    activation="swish",
++    block_size=128,
++    num_warps=(1, 2, 4, 8),
++    num_stages=(1, 2),
++    max_num_configs=8,
++):
++    """RMSNormGated with a specialized layout and shape-keyed autotuning.
++
++    The default candidates target the vLLM GDN hot path and cache the best
++    launch configuration for each input shape, dtype, and stride signature.
++    """
++    if input.ndim == 0:
++        raise ValueError("input must have at least one dimension")
++
++    if activation not in ("silu", "sigmoid", "swish"):
++        raise ValueError("activation must be one of 'silu', 'sigmoid', or 'swish'")
++
++    hidden_size = input.shape[-1]
++    if group_size is not None:
++        if not isinstance(group_size, int) or isinstance(group_size, bool):
++            raise TypeError("group_size must be a positive integer or None")
++        if group_size <= 0:
++            raise ValueError("group_size must be a positive integer")
++        if hidden_size % group_size != 0:
++            raise ValueError("hidden size must be divisible by group_size")
++        num_normalized_elements = group_size
++    else:
++        num_normalized_elements = hidden_size
++
++    if weight is None:
++        weight = torch.ones(
++            hidden_size,
++            device=input.device,
++            dtype=input.dtype,
++        )
++    weight = weight.expand_as(input)
++
++    has_gate = z is not None
++    gate_dtype = input.dtype
++    if has_gate:
++        z = z.expand_as(input)
++        gate_dtype = z.dtype
++
++    output = torch.empty_like(input)
++    kernel = _cached_make(
++        ntops.kernels.rms_norm_gated.premake,
++        input.ndim,
++        hidden_size,
++        group_size,
++        norm_before_gate,
++        activation,
++        input_dtype=input.dtype,
++        gate_dtype=gate_dtype,
++        weight_dtype=weight.dtype,
++        output_dtype=output.dtype,
++        block_size=block_size,
++        has_gate=has_gate,
++        num_warps=num_warps,
++        num_stages=num_stages,
++        max_num_configs=max_num_configs,
++    )
++
++    if has_gate:
++        kernel(input, z, weight, eps, output, num_normalized_elements)
++    else:
++        kernel(input, weight, eps, output, num_normalized_elements)
++
++    return output
+diff --git a/tests/test_rms_norm_gated.py b/tests/test_rms_norm_gated.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b95e9563b2ccc80b2f1233a5518ed33e19649dff
+--- /dev/null
++++ b/tests/test_rms_norm_gated.py
+@@ -0,0 +1,111 @@
++import pytest
++import torch
++import torch.nn.functional as F
++
++import ntops
++from tests.skippers import skip_if_cuda_not_available
++
++
++def _reference_rms_norm_gated(
++    input,
++    z,
++    weight,
++    eps,
++    group_size,
++    norm_before_gate,
++    activation,
++):
++    x = input.float()
++    weight = weight.float()
++    z = None if z is None else z.float()
++    act_fn = torch.sigmoid if activation == "sigmoid" else F.silu
++
++    if z is not None and not norm_before_gate:
++        x = x * act_fn(z)
++
++    if group_size is None:
++        variance = x.square().mean(dim=-1, keepdim=True)
++        output = x * torch.rsqrt(variance + eps) * weight
++    else:
++        x_group = x.reshape(*x.shape[:-1], -1, group_size)
++        variance = x_group.square().mean(dim=-1, keepdim=True)
++        output = (x_group * torch.rsqrt(variance + eps)).reshape_as(x) * weight
++
++    if z is not None and norm_before_gate:
++        output = output * act_fn(z)
++
++    return output.to(input.dtype)
++
++
++@skip_if_cuda_not_available
++@pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
++@pytest.mark.parametrize("group_size", (None, 4))
++@pytest.mark.parametrize("norm_before_gate", (False, True))
++@pytest.mark.parametrize("activation", ("swish", "sigmoid"))
++def test_rms_norm_gated(dtype, group_size, norm_before_gate, activation):
++    input = torch.randn((2, 3, 8), dtype=dtype, device="cuda")
++    z = torch.randn_like(input)
++    weight = torch.randn((8,), dtype=dtype, device="cuda")
++
++    output = ntops.torch.rms_norm_gated(
++        input,
++        z,
++        weight,
++        group_size=group_size,
++        norm_before_gate=norm_before_gate,
++        activation=activation,
++    )
++    reference = _reference_rms_norm_gated(
++        input,
++        z,
++        weight,
++        1e-5,
++        group_size,
++        norm_before_gate,
++        activation,
++    )
++
++    torch.testing.assert_close(output, reference, rtol=2e-3, atol=2e-3)
++
++
++@skip_if_cuda_not_available
++def test_rms_norm_gated_without_gate_or_weight():
++    input = torch.randn((2, 8), dtype=torch.float32, device="cuda")
++
++    output = ntops.torch.rms_norm_gated(input)
++    reference = torch.rsqrt(input.square().mean(dim=-1, keepdim=True) + 1e-5) * input
++
++    torch.testing.assert_close(output, reference, rtol=2e-3, atol=2e-3)
++
++
++@skip_if_cuda_not_available
++def test_rms_norm_gated_hidden_size_larger_than_block_size():
++    input = torch.randn((2, 257), dtype=torch.float32, device="cuda")
++    z = torch.randn_like(input)
++    weight = torch.randn((257,), dtype=torch.float32, device="cuda")
++
++    output = ntops.torch.rms_norm_gated(input, z, weight, block_size=128)
++    reference = _reference_rms_norm_gated(
++        input,
++        z,
++        weight,
++        1e-5,
++        None,
++        False,
++        "swish",
++    )
++
++    torch.testing.assert_close(output, reference, rtol=2e-3, atol=2e-3)
++
++
++def test_rms_norm_gated_validates_arguments():
++    input = torch.randn((2, 8))
++
++    with pytest.raises(ValueError, match="activation"):
++        ntops.torch.rms_norm_gated(input, activation="gelu")
++
++    with pytest.raises(ValueError, match="positive integer"):
++        ntops.torch.rms_norm_gated(input, group_size=0)
++
++    with pytest.raises(ValueError, match="divisible"):
++        ntops.torch.rms_norm_gated(input, group_size=3)
